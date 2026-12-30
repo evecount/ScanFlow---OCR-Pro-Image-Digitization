@@ -1,0 +1,9 @@
+node_modules
+dist
+data
+.pglite
+*.sqlite
+*.sqlite-journal
+.env
+.env.*
+!.env.example
