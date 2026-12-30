@@ -23,6 +23,10 @@ export function timingSafeEqual(a, b) {
   return crypto.timingSafeEqual(left, right);
 }
 
+export function createDeliveryToken(secret, orderId) {
+  return hmacSign(secret, `delivery:${orderId}`);
+}
+
 export function createDownloadToken(secret, orderId, expiresAt) {
   const payload = `${orderId}.${expiresAt}`;
   return `${payload}.${hmacSign(secret, payload)}`;

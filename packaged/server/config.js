@@ -15,6 +15,17 @@ export const PRIVACY_NOTICE =
 export const REFUND_COPY =
   "Digital downloads are non-refundable once delivered, except in cases of technical error or duplicate charge—email gwen@evecount.com and we'll make it right.";
 export const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+export const MAX_EXTRACTION_ATTEMPTS = 3;
+export const MAX_PENDING_ORDERS = 200;
+export const PENDING_ORDER_TTL_MS = 2 * 60 * 60 * 1000;
+export const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+export const RATE_LIMITS = {
+  preview: 30,
+  orders: 10,
+  checkout: 10,
+  success: 20,
+  retry: 6,
+};
 
 export function stripePriceId() {
   return process.env.STRIPE_PRICE_ID?.trim() || DEFAULT_PRICE_ID;
@@ -33,7 +44,8 @@ export function isProductionHost() {
 }
 
 export function demoModeAllowed() {
-  // Live Stripe/Gemini keys always take precedence. Sample checkout and extraction
-  // keep the app usable on this VM and on a freshly published host before secrets are added.
-  return true;
+  // Demo checkout is only for local preview. Published and production hosts must
+  // take a real Stripe payment before any paid extraction runs.
+  if (isProductionHost()) return false;
+  return process.env.SCANFLOW_ALLOW_DEMO !== '0';
 }

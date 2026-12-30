@@ -1,4 +1,5 @@
 import { extractionToCsv } from './csv.js';
+import { MAX_EXTRACTION_ATTEMPTS } from './config.js';
 import { sendDeliveryEmail } from './email.js';
 import { createDownloadToken } from './tokens.js';
 
@@ -79,7 +80,18 @@ async function fulfillOnce({ db, gemini, orderId, downloadSecret, baseUrl }) {
     return { order, extraction: existing, reused: true };
   }
 
-  await db.run('UPDATE orders SET status = ?, error = NULL WHERE id = ?', ['extracting', orderId]);
+  const attempts = Number(order.retry_count || 0);
+  if (attempts >= MAX_EXTRACTION_ATTEMPTS) {
+    throw Object.assign(new Error('Extraction retry limit reached. Email gwen@evecount.com for help.'), {
+      status: 429,
+    });
+  }
+
+  await db.run('UPDATE orders SET status = ?, error = NULL, retry_count = ? WHERE id = ?', [
+    'extracting',
+    attempts + 1,
+    orderId,
+  ]);
   const fields = JSON.parse(order.fields_json);
   const regions = order.regions_json ? JSON.parse(order.regions_json) : [];
   const pages = await loadPages(db, orderId, { includeImages: true });

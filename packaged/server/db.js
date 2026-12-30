@@ -23,7 +23,9 @@ CREATE TABLE IF NOT EXISTS orders (
   created_at TEXT NOT NULL,
   paid_at TEXT,
   delivered_at TEXT,
-  files_deleted_at TEXT
+  files_deleted_at TEXT,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  delivery_token_hash TEXT
 );
 CREATE TABLE IF NOT EXISTS order_pages (
   order_id TEXT NOT NULL,
@@ -66,13 +68,17 @@ export async function createDb(options = {}) {
       authToken: options.tursoToken ?? process.env.TURSO_AUTH_TOKEN?.trim() ?? undefined,
     });
     await client.executeMultiple(SCHEMA);
-    return wrapLibsql(client);
+    const db = wrapLibsql(client);
+    await ensureOrderColumns(db);
+    return db;
   }
 
   if (databaseUrl) {
     const pool = new pg.Pool({ connectionString: databaseUrl, max: 5 });
     await pool.query(SCHEMA);
-    return wrapPg(pool);
+    const db = wrapPg(pool);
+    await ensureOrderColumns(db);
+    return db;
   }
 
   const published = (process.env.CURSOR_APP_ID?.trim() ?? '') !== '';
@@ -85,7 +91,23 @@ export async function createDb(options = {}) {
   mkdirSync(path.dirname(sqlitePath), { recursive: true });
   const sqlite = new DatabaseSync(sqlitePath);
   sqlite.exec(SCHEMA);
-  return wrapSqlite(sqlite);
+  const db = wrapSqlite(sqlite);
+  await ensureOrderColumns(db);
+  return db;
+}
+
+async function ensureOrderColumns(db) {
+  const statements = [
+    'ALTER TABLE orders ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE orders ADD COLUMN delivery_token_hash TEXT',
+  ];
+  for (const sql of statements) {
+    try {
+      await db.exec(sql);
+    } catch {
+      // Column already exists on upgraded databases.
+    }
+  }
 }
 
 function wrapSqlite(sqlite) {

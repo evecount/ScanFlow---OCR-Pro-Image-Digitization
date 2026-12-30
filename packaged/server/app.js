@@ -6,10 +6,12 @@ import {
   DEFAULT_FIELDS,
   MAX_FILE_BYTES,
   MAX_PAGES,
+  MAX_PENDING_ORDERS,
+  PENDING_ORDER_TTL_MS,
   PRIVACY_NOTICE,
+  RATE_LIMITS,
   REFUND_COPY,
   demoModeAllowed,
-  stripeSecretKey,
 } from './config.js';
 import { assertBatchLimits } from './limits.js';
 import { buildSamplePreview } from './preview.js';
@@ -29,7 +31,16 @@ import {
   parseExtraction,
   revokeOrder,
 } from './fulfill.js';
-import { randomId, randomToken, sha256, timingSafeEqual, verifyDownloadToken, verifyResendSignature } from './tokens.js';
+import {
+  createDeliveryToken,
+  randomId,
+  randomToken,
+  sha256,
+  timingSafeEqual,
+  verifyDownloadToken,
+  verifyResendSignature,
+} from './tokens.js';
+import { rateLimit } from './rateLimit.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 
@@ -44,6 +55,31 @@ function requireAccess(order, token) {
   }
   if (!token || !timingSafeEqual(sha256(token), order.access_token_hash)) {
     throw Object.assign(new Error('This order link is not valid.'), { status: 403 });
+  }
+}
+
+function requireDelivery(order, token) {
+  if (!order) {
+    throw Object.assign(new Error('Order not found.'), { status: 404 });
+  }
+  if (!token || !order.delivery_token_hash || !timingSafeEqual(sha256(token), order.delivery_token_hash)) {
+    throw Object.assign(new Error('This order link is not valid.'), { status: 403 });
+  }
+}
+
+async function expireStalePendingOrders(db) {
+  const cutoff = new Date(Date.now() - PENDING_ORDER_TTL_MS).toISOString();
+  const stale = await db.all(
+    `SELECT id FROM orders WHERE status IN ('pending', 'checkout') AND created_at < ?`,
+    [cutoff],
+  );
+  for (const row of stale) {
+    await db.run('UPDATE order_pages SET image_b64 = NULL WHERE order_id = ?', [row.id]);
+    await db.run('UPDATE orders SET status = ?, files_deleted_at = ? WHERE id = ?', [
+      'expired',
+      new Date().toISOString(),
+      row.id,
+    ]);
   }
 }
 
@@ -146,21 +182,43 @@ export function createApp({ db, gemini, stripe, downloadSecret, serveClient = tr
     });
   });
 
-  app.post('/api/preview', (req, res) => {
+  app.post('/api/preview', rateLimit('preview', RATE_LIMITS.preview), (req, res) => {
     try {
-      const { fields, pages } = assertBatchLimits({
-        pages: req.body?.pages,
-        fields: req.body?.fields?.length ? req.body.fields : DEFAULT_FIELDS,
-        hints: req.body?.hints,
-      });
-      res.json(buildSamplePreview(fields, pages));
+      const pages = Array.isArray(req.body?.pages) ? req.body.pages : [];
+      if (pages.length === 0) {
+        throw Object.assign(new Error('Upload at least one page.'), { status: 400 });
+      }
+      if (pages.length > MAX_PAGES) {
+        throw Object.assign(new Error(`A batch can include at most ${MAX_PAGES} pages.`), { status: 400 });
+      }
+      const fields = (req.body?.fields?.length ? req.body.fields : DEFAULT_FIELDS)
+        .map((field) => String(field || '').trim())
+        .filter(Boolean);
+      if (!fields.length) {
+        throw Object.assign(new Error('Define at least one extraction field.'), { status: 400 });
+      }
+      res.json(
+        buildSamplePreview(
+          fields,
+          pages.map((page, index) => ({ displayName: String(page?.displayName || `Page ${index + 1}`) })),
+        ),
+      );
     } catch (error) {
       jsonError(res, error);
     }
   });
 
-  app.post('/api/orders', async (req, res) => {
+  app.post('/api/orders', rateLimit('orders', RATE_LIMITS.orders), async (req, res) => {
     try {
+      await expireStalePendingOrders(db);
+      const pending = await db.get(
+        `SELECT COUNT(*) AS count FROM orders WHERE status IN ('pending', 'checkout')`,
+      );
+      if (Number(pending?.count || 0) >= MAX_PENDING_ORDERS) {
+        throw Object.assign(new Error('Too many unpaid batches are waiting. Please try again later.'), {
+          status: 429,
+        });
+      }
       const { fields, pages } = assertBatchLimits({
         pages: req.body?.pages,
         fields: req.body?.fields?.length ? req.body.fields : DEFAULT_FIELDS,
@@ -224,7 +282,7 @@ export function createApp({ db, gemini, stripe, downloadSecret, serveClient = tr
     }
   });
 
-  app.post('/api/checkout', async (req, res) => {
+  app.post('/api/checkout', rateLimit('checkout', RATE_LIMITS.checkout), async (req, res) => {
     try {
       const order = await loadOrder(db, req.body?.orderId);
       requireAccess(order, req.body?.accessToken);
@@ -266,7 +324,7 @@ export function createApp({ db, gemini, stripe, downloadSecret, serveClient = tr
     }
   });
 
-  app.get('/api/success', async (req, res) => {
+  app.get('/api/success', rateLimit('success', RATE_LIMITS.success), async (req, res) => {
     try {
       const sessionId = String(req.query.session_id || '');
       if (!sessionId) {
@@ -311,7 +369,11 @@ export function createApp({ db, gemini, stripe, downloadSecret, serveClient = tr
         downloadSecret,
         baseUrl: requestBaseUrl(req),
       });
-      const downloadToken = randomToken();
+      const deliveryToken = createDeliveryToken(downloadSecret, order.id);
+      await db.run('UPDATE orders SET delivery_token_hash = ? WHERE id = ?', [
+        sha256(deliveryToken),
+        order.id,
+      ]);
       res.json({
         orderId: order.id,
         status: result.order.status,
@@ -319,7 +381,7 @@ export function createApp({ db, gemini, stripe, downloadSecret, serveClient = tr
         extraction: result.extraction,
         reused: result.reused,
         filesDeleted: true,
-        downloadToken,
+        deliveryToken,
         refundCopy: REFUND_COPY,
         demo: sessionId.startsWith('cs_demo_') || !geminiClient.enabled,
       });
@@ -328,10 +390,14 @@ export function createApp({ db, gemini, stripe, downloadSecret, serveClient = tr
     }
   });
 
-  app.post('/api/orders/:id/retry', async (req, res) => {
+  app.post('/api/orders/:id/retry', rateLimit('retry', RATE_LIMITS.retry), async (req, res) => {
     try {
       const order = await loadOrder(db, req.params.id);
-      requireAccess(order, req.body?.accessToken);
+      if (req.body?.deliveryToken) {
+        requireDelivery(order, req.body.deliveryToken);
+      } else {
+        requireAccess(order, req.body?.accessToken);
+      }
       if (!['paid', 'failed', 'extracting', 'delivered'].includes(order.status)) {
         throw Object.assign(new Error('Payment is required before extraction.'), { status: 402 });
       }
@@ -370,11 +436,8 @@ export function createApp({ db, gemini, stripe, downloadSecret, serveClient = tr
       if (order?.status === 'refunded') {
         throw Object.assign(new Error('This order was refunded.'), { status: 410 });
       }
-      if (req.body?.sessionId) {
-        const sessionOrder = await db.get('SELECT * FROM orders WHERE stripe_session_id = ?', [req.body.sessionId]);
-        if (!sessionOrder || sessionOrder.id !== order?.id) {
-          throw Object.assign(new Error('This order link is not valid.'), { status: 403 });
-        }
+      if (req.body?.deliveryToken) {
+        requireDelivery(order, req.body.deliveryToken);
       } else {
         requireAccess(order, req.body?.accessToken);
       }
@@ -404,10 +467,8 @@ export function createApp({ db, gemini, stripe, downloadSecret, serveClient = tr
   app.get('/api/orders/:id/csv', async (req, res) => {
     try {
       const order = await loadOrder(db, req.params.id);
-      if (req.query.session_id) {
-        if (order?.stripe_session_id !== req.query.session_id) {
-          throw Object.assign(new Error('This order link is not valid.'), { status: 403 });
-        }
+      if (req.query.delivery_token) {
+        requireDelivery(order, req.query.delivery_token);
       } else {
         requireAccess(order, req.query.token);
       }

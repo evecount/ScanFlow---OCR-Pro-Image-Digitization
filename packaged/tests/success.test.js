@@ -42,7 +42,7 @@ test('success verifies payment, extracts once, deletes files, and serves CSV', a
     assert.equal(pages.every((page) => page.image_b64 == null), true);
 
     const csvResponse = await fetch(
-      `${ctx.baseUrl}/api/orders/${order.orderId}/csv?session_id=cs_test_123`,
+      `${ctx.baseUrl}/api/orders/${order.orderId}/csv?delivery_token=${encodeURIComponent(first.data.deliveryToken)}`,
     );
     const csv = await csvResponse.text();
     assert.equal(csvResponse.status, 200);
@@ -109,6 +109,9 @@ test('failed extraction can be retried without paying again', async () => {
     });
     assert.equal(retried.response.status, 200);
     assert.equal(retried.data.extraction[0].values.Vendor, 'retry-Vendor');
+
+    const bareCsv = await fetch(`${ctx.baseUrl}/api/orders/${order.orderId}/csv?session_id=cs_test_123`);
+    assert.equal(bareCsv.status, 403);
   } finally {
     await ctx.close();
   }

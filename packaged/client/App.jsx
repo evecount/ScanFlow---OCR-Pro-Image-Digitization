@@ -105,6 +105,9 @@ function SuccessPage() {
     async function load() {
       try {
         const data = await api(`/api/success?session_id=${encodeURIComponent(sessionId)}`);
+        if (data.orderId && data.deliveryToken) {
+          sessionStorage.setItem(`scanflow-delivery:${data.orderId}`, data.deliveryToken);
+        }
         if (!cancelled) setState({ loading: false, error: '', data });
       } catch (error) {
         if (!cancelled) setState({ loading: false, error: error.message, data: null });
@@ -133,7 +136,10 @@ function SuccessPage() {
     try {
       await api(`/api/orders/${state.data.orderId}/results`, {
         method: 'PATCH',
-        body: JSON.stringify({ sessionId, extraction: state.data.extraction }),
+        body: JSON.stringify({
+          deliveryToken: state.data.deliveryToken,
+          extraction: state.data.extraction,
+        }),
       });
       setSaved(true);
     } finally {
@@ -143,16 +149,18 @@ function SuccessPage() {
 
   const downloadCsv = async () => {
     await saveEdits();
-    window.location.href = `/api/orders/${state.data.orderId}/csv?session_id=${encodeURIComponent(sessionId)}`;
+    window.location.href = `/api/orders/${state.data.orderId}/csv?delivery_token=${encodeURIComponent(state.data.deliveryToken)}`;
   };
 
   const retry = async () => {
     setState((prev) => ({ ...prev, loading: true, error: '' }));
     try {
       const token = sessionStorage.getItem(storageKey(state.data?.orderId || '')) || '';
+      const deliveryToken =
+        state.data?.deliveryToken || sessionStorage.getItem(`scanflow-delivery:${state.data?.orderId || ''}`) || '';
       const data = await api(`/api/orders/${state.data.orderId}/retry`, {
         method: 'POST',
-        body: JSON.stringify({ accessToken: token }),
+        body: JSON.stringify(deliveryToken ? { deliveryToken } : { accessToken: token }),
       });
       setState({
         loading: false,
@@ -283,8 +291,6 @@ function HomePage() {
           hints,
           pages: pages.map((page) => ({
             displayName: page.displayName,
-            mimeType: page.mimeType,
-            imageBase64: page.imageBase64,
           })),
         }),
       });
