@@ -1,0 +1,2 @@
+ALTER TABLE orders ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN delivery_token_hash TEXT;
